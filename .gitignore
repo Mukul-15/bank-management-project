@@ -1,3 +1,19 @@
-node_modules/
-dist/
-.env
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Databases & Migration
+*.db
+*.db-journal
+*.migrated
+
+# Environment
+.env/
+venv/
+ENV/
+
+# OS
+.DS_Store
+Thumbs.db
