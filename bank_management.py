@@ -66,6 +66,12 @@ def init_db() -> None:
                 is_admin INTEGER DEFAULT 0
             )
         """)
+
+        # Schema Migration: Add is_admin if it doesn't exist (handles existing DBs)
+        cursor.execute("PRAGMA table_info(users)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if 'is_admin' not in columns:
+            cursor.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0")
         
         # Transactions Table
         cursor.execute("""
@@ -296,7 +302,7 @@ def withdraw(username: str) -> None:
         cursor.execute("UPDATE users SET balance = ? WHERE username = ?", (str(new_bal), username))
         record_transaction(cursor, username, "WITHDRAW", amount, new_bal)
         conn.commit()
-    print(f"Withdrew {format_money(amount)}.")
+    print(f"Successfully withdrew {format_money(amount)}. New Balance: {format_money(new_bal)}")
 
 
 def transfer(username: str) -> None:
@@ -317,7 +323,9 @@ def transfer(username: str) -> None:
 
         try:
             sender_bal = Decimal(cursor.execute("SELECT balance FROM users WHERE username = ?", (username,)).fetchone()["balance"])
-            if amount > sender_bal: print("Insufficient funds."); return
+            if amount > sender_bal: 
+                print(f"Insufficient funds.")
+                return
 
             # Atomic Transfer
             new_sender_bal = sender_bal - amount
@@ -330,7 +338,8 @@ def transfer(username: str) -> None:
             record_transaction(cursor, recipient, f"TRANSFER FROM {username}", amount, new_recip_bal)
 
             conn.commit()
-            print(f"Transferred {format_money(amount)} to '{recipient}'.")
+            print(f"Successfully transferred {format_money(amount)} to '{recipient}'.")
+            print(f"Remaining Balance: {format_money(new_sender_bal)}")
         except Exception as e:
             conn.rollback()
             print(f"Transfer failed: {e}")
@@ -344,6 +353,81 @@ def show_history(username: str) -> None:
     for r in rows:
         print(f"{r['timestamp']:<20} | {r['type']:<20} | {format_money(Decimal(r['amount'])):<10} | {format_money(Decimal(r['balance_after'])):<10}")
 
+
+# --- Password Management Engine ---
+
+def forgot_password() -> None:
+    print("\n=== Forgot Password ===")
+    username = prompt_nonempty("Username: ")
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+        user = cursor.fetchone()
+        
+        if not user:
+            print("User not found.")
+            return
+
+        print("1) Answer security question\n2) Generate temporary PIN")
+        choice = input("Option: ").strip()
+
+        if choice == "1":
+            print(f"Question: {user['sec_q']}")
+            ans = prompt_nonempty("Answer: ")
+            if secrets.compare_digest(hash_secret(ans, bytes.fromhex(user['sec_salt'])), user['sec_hash']):
+                reset_password_flow(username)
+            else:
+                print("Incorrect answer.")
+
+        elif choice == "2":
+            pin = f"{secrets.randbelow(1_000_000):06d}"
+            expiry = (datetime.utcnow() + timedelta(minutes=TEMP_PIN_TTL_MINUTES)).isoformat()
+            cursor.execute("UPDATE users SET temp_pin = ?, pin_expiry = ? WHERE username = ?", (pin, expiry, username))
+            conn.commit()
+            print(f"Temporary PIN generated: {pin} (Expires in 10 mins)")
+            
+            entered = prompt_nonempty("Enter PIN to reset: ")
+            cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+            user = cursor.fetchone()
+            if user['temp_pin'] == entered and datetime.utcnow() <= datetime.fromisoformat(user['pin_expiry']):
+                cursor.execute("UPDATE users SET temp_pin = NULL, pin_expiry = NULL WHERE username = ?", (username,))
+                conn.commit()
+                reset_password_flow(username)
+            else:
+                print("Invalid or expired PIN.")
+
+def reset_password_flow(username: str) -> None:
+    while True:
+        pw = prompt_nonempty("New password: ")
+        if not is_strong_password(pw):
+            print("Weak password! Must be 8+ chars, with Upper, Lower, Digit, and Special char.")
+            continue
+        if pw != prompt_nonempty("Confirm: "):
+            print("Passwords do not match.")
+            continue
+        break
+    
+    pw_data = create_password_record(pw)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE users SET password_hash = ?, salt = ?, iterations = ?
+            WHERE username = ?
+        """, (pw_data["hash"], pw_data["salt"], pw_data["iterations"], username))
+        conn.commit()
+    print("Password reset successfully.")
+
+def change_password(username: str) -> None:
+    print("\n=== Change Password ===")
+    current = prompt_nonempty("Current password: ")
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+        user = cursor.fetchone()
+        if not verify_password(current, user["password_hash"], user["salt"], user["iterations"]):
+            print("Current password is incorrect.")
+            return
+        reset_password_flow(username)
 
 # --- Admin Engine ---
 
@@ -391,8 +475,7 @@ def auth_menu() -> Optional[str]:
             u = login()
             if u: return u
         elif c == "3":
-            # (Snippet for recovery same as previous, omitted for brevity but preserved in full logic)
-            print("Recovery flow triggered... (Same as previous implemented logic)")
+            forgot_password()
         elif c == "4": return None
 
 def banking_menu(username: str) -> None:
@@ -412,7 +495,7 @@ def banking_menu(username: str) -> None:
         elif c == "4": transfer(username)
         elif c == "5": show_history(username)
         elif c == "6": 
-             print("Changing password...") # (Call same reset logic)
+             change_password(username)
         elif c == "7" and is_admin: admin_menu(username)
         elif c == "0": return
 
